@@ -6,11 +6,12 @@ A shared Excalidraw board for you and your Pi agent. Draw with the mouse in a Ch
 
 You need Docker (tested with Colima), Node.js with `npx`, `jq`, and Git. For the window toggle, install Google Chrome, AeroSpace, and Rectangle. Configure AeroSpace to float canvas and terminal windows so Rectangle can resize them.
 
-Clone this repo, then link the executable under a directory on your `PATH`:
+Clone this repo and run these commands from the clone. If you already have the single-board prototype at `~/.local/bin/pi-canvas`, move it aside before creating the link.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 ln -s "$PWD/bin/pi-canvas" "$HOME/.local/bin/pi-canvas"
+pi install git:github.com/unnxt30/pi-canvas
 ```
 
 From your project directory, run:
@@ -20,7 +21,7 @@ pi-canvas show
 pi mcp add -l canvas --exposure deferred -- "$HOME/.local/bin/pi-canvas" mcp
 ```
 
-If Pi is already running, use `/reload`. Trust the project to load its MCP entry. Ask Pi to draw the request path on the `canvas` server. Draw a question next to a box, then ask Pi to read the board before it answers. You can open and edit the board even when Pi is idle.
+If Pi is already running, use `/reload`. Trust the project to load its MCP entry. Run `/skill:pi-canvas Draw the request path` to load the [collaboration skill](skills/pi-canvas/SKILL.md). The skill guides Pi. The project MCP entry provides the canvas tools. Draw a question next to a box, then ask Pi to read the board before it answers. You can open and edit the board even when Pi is idle.
 
 To use the board without AeroSpace or Rectangle, run `pi-canvas url` and open the printed address in a browser.
 
