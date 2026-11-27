@@ -1,6 +1,4 @@
-# pi-canvas
-
-<img src="assets/pi-canvas-lockup-dark.svg" alt="pi-canvas logo" width="480">
+# <img src="assets/pi-canvas-lockup-dark.svg" alt="pi-canvas" width="480">
 
 A shared Excalidraw board for you and your Pi agent. Draw with the mouse in a Chrome app window beside your terminal. Pi can read the same scene and edit it through MCP. This is a macOS preview, not a native Rex pane.
 
