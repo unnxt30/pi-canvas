@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# pi-canvas: one Excalidraw canvas server per project, shown as a tiled window
+# beside your terminal. See README.md.
+set -euo pipefail
+
+HOME_DIR="${PI_CANVAS_HOME:-$HOME/.pi-canvas}"
+IMAGE="${PI_CANVAS_IMAGE:-ghcr.io/yctimlin/mcp_excalidraw-canvas:latest}"
+MCP_PKG="${PI_CANVAS_MCP_PKG:-mcp-excalidraw-server@2.2.0}"
+MEMORY="${PI_CANVAS_MEMORY:-256m}"
+BASE_PORT="${PI_CANVAS_BASE_PORT:-3100}"
+PROFILE="$HOME_DIR/chrome-profile"
+STORE="$HOME_DIR/boards"
+REG="$HOME_DIR/ports" # one line per project: <slug> <port> <root>
+STATE="$HOME_DIR/state"
+PARK="pi-canvas-parked"
+export npm_config_cache="${npm_config_cache:-$HOME_DIR/npm-cache}"
+
+case "${PI_CANVAS_SPLIT:-half}" in
+  third) LEFT=first-third RIGHT=last-two-thirds ;;
+  *) LEFT=left-half RIGHT=right-half ;;
+esac
+
+log() { echo "pi-canvas: $*" >&2; }
+die() { log "$*"; exit 1; }
+
+mkdir -p "$HOME_DIR" "$STATE"
+touch "$REG"
+
+# ---------- project ----------
+
+project() { # sets ROOT NAME SLUG CTR PORT URL for the project that contains $PWD
+  ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+  NAME=$(basename "$ROOT" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9-\n' '-')
+  SLUG="$NAME-$(printf %s "$ROOT" | shasum | cut -c1-6)"
+  CTR="pi-canvas-$SLUG"
+  PORT=$(awk -v s="$SLUG" '$1==s {print $2; exit}' "$REG")
+  if [ -z "$PORT" ]; then
+    PORT=$(awk -v b="$BASE_PORT" 'BEGIN {m=b-1} $2>m {m=$2} END {print m+1}' "$REG")
+    while lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; do PORT=$((PORT + 1)); done
+    echo "$SLUG $PORT $ROOT" >>"$REG"
+  fi
+  URL="http://127.0.0.1:$PORT"
+}
+
+health() { curl -sf -m 2 "$1/health"; }
+
+start() {
+  health "$URL" >/dev/null && return 0
+  if docker container inspect "$CTR" >/dev/null 2>&1; then
+    docker start "$CTR" >/dev/null
+  else
+    # /home/nodejs belongs to the image's nodejs user, so a fresh volume mounted there is writable.
+    docker run -d --name "$CTR" --memory "$MEMORY" -p "127.0.0.1:$PORT:3000" \
+      -e EXCALIDRAW_DATA_DIR=/home/nodejs -v "$CTR:/home/nodejs" \
+      --label "pi-canvas.root=$ROOT" "$IMAGE" >/dev/null
+  fi
+  for _ in $(seq 1 60); do health "$URL" >/dev/null && return 0; sleep 0.25; done
+  die "server for $NAME did not start on $URL (see: docker logs $CTR)"
+}
+
+fit() {
+  curl -s -m 2 -X POST "$URL/api/viewport" -H 'Content-Type: application/json' \
+    -d '{"scrollToContent":true}' >/dev/null || true
+}
+
+# ---------- windows (AeroSpace + Rectangle) ----------
+
+chrome_pid() { # main process of the shared canvas Chrome instance
+  ps -axo pid=,args= | awk -v p="--user-data-dir=$PROFILE" 'index($0, p) && !index($0, "--type=") {print $1; exit}'
+}
+
+chrome_windows() {
+  local pid; pid=$(chrome_pid)
+  [ -n "$pid" ] || return 0
+  aerospace list-windows --all --format '%{window-id}|%{app-pid}' | awk -F'|' -v p="$pid" '$2==p {print $1}'
+}
+
+canvas_window() { # prints "<window-id>|<workspace>" for this project's window, if it is open
+  local id; id=$(cat "$STATE/$SLUG.win" 2>/dev/null) || return 0
+  aerospace list-windows --all --format '%{window-id}|%{workspace}' | awk -F'|' -v i="$id" '$1==i {print $1"|"$2; exit}'
+}
+
+place() { # place <window-id> <rectangle-action>
+  aerospace focus --window-id "$1"
+  sleep 0.15
+  open -g "rectangle://execute-action?name=$2"
+  sleep 0.25
+}
+
+open_window() {
+  local before new=""
+  before=$(chrome_windows)
+  mkdir -p "$PROFILE"
+  open -na "Google Chrome" --args --user-data-dir="$PROFILE" --app="$URL" \
+    --no-first-run --no-default-browser-check
+  for _ in $(seq 1 40); do
+    for id in $(chrome_windows); do grep -qx "$id" <<<"$before" || { new=$id; break; }; done
+    [ -n "$new" ] && break
+    sleep 0.25
+  done
+  [ -n "$new" ] || die "canvas window did not appear"
+  echo "$new" >"$STATE/$SLUG.win"
+  sleep 0.6 # a fresh window ignores Rectangle until it finishes its first layout
+}
+
+show() {
+  start
+  local here left win
+  here=$(aerospace list-workspaces --focused)
+  left=$(aerospace list-windows --focused --format '%{window-id}' 2>/dev/null || true)
+  win=$(canvas_window)
+  [ -n "$win" ] || { open_window; win=$(canvas_window); }
+  local id=${win%%|*} ws=${win#*|}
+  [ "$ws" = "$here" ] || aerospace move-node-to-workspace --window-id "$id" "$here"
+  # The window that had focus (your terminal) takes the left side.
+  if [ -n "$left" ] && [ "$left" != "$id" ] && ! grep -qx "$left" <<<"$(chrome_windows)"; then
+    echo "$left" >"$STATE/$SLUG.left"
+    place "$left" "$LEFT"
+  fi
+  place "$id" "$RIGHT"
+  fit
+}
+
+restore_left() {
+  local left; left=$(cat "$STATE/$SLUG.left" 2>/dev/null) || return 0
+  aerospace list-windows --all --format '%{window-id}' | grep -qx "$left" && place "$left" maximize
+  return 0
+}
+
+hide() {
+  local win; win=$(canvas_window)
+  [ -n "$win" ] && aerospace move-node-to-workspace --window-id "${win%%|*}" "$PARK"
+  restore_left
+}
+
+close_window() {
+  local win; win=$(canvas_window)
+  [ -n "$win" ] && aerospace close --window-id "${win%%|*}"
+  rm -f "$STATE/$SLUG.win"
+  restore_left
+}
+
+status() {
+  local running=false clients=0 win view=closed h
+  if h=$(health "$URL"); then running=true; clients=$(jq -r '.websocket_clients // 0' <<<"$h"); fi
+  win=$(canvas_window)
+  if [ -n "$win" ]; then
+    [ "${win#*|}" = "$PARK" ] && view=hidden || view=shown
+  fi
+  jq -n --arg p "$NAME" --arg r "$ROOT" --arg u "$URL" --argjson run "$running" \
+    --argjson c "$clients" --arg v "$view" \
+    '{project: $p, root: $r, url: $u, running: $run, viewers: $c, window: $v}'
+}
+
+# ---------- all projects ----------
+
+each_project() { # each_project <fn>; calls fn with slug port root
+  local slug port root
+  while read -r slug port root; do [ -n "$slug" ] && "$1" "$slug" "$port" "$root"; done <"$REG"
+}
+
+ls_one() {
+  local h state=stopped clients=- mem=-
+  if h=$(health "http://127.0.0.1:$2"); then
+    state=running clients=$(jq -r '.websocket_clients' <<<"$h")
+    mem=$(docker stats --no-stream --format '{{.MemUsage}}' "pi-canvas-$1" 2>/dev/null | cut -d' ' -f1)
+  fi
+  printf '%-28s %-6s %-8s %-8s %-9s %s\n' "$1" "$2" "$state" "$clients" "$mem" "$3"
+}
+
+gc_one() { # stop servers that no window is watching; their boards stay in the volume
+  local h
+  h=$(health "http://127.0.0.1:$2") || return 0
+  if [ "$(jq -r '.websocket_clients' <<<"$h")" = 0 ]; then
+    docker stop "pi-canvas-$1" >/dev/null && log "stopped $1 (no viewers)"
+  fi
+}
+
+# ---------- boards store (git) ----------
+
+cli() { EXPRESS_SERVER_URL="$URL" npx -y "$MCP_PKG" "$@"; }
+
+save() {
+  local topic=${1:?usage: pi-canvas save <topic>}
+  start
+  mkdir -p "$STORE/$NAME"
+  [ -d "$STORE/.git" ] || git -C "$STORE" init -q
+  cli export --out "$STORE/$NAME/$topic.excalidraw" >/dev/null
+  git -C "$STORE" add "$NAME/$topic.excalidraw"
+  git -C "$STORE" commit -qm "$NAME: $topic" && log "saved $STORE/$NAME/$topic.excalidraw" || log "no changes"
+}
+
+load() {
+  local topic=${1:?usage: pi-canvas load <topic>} f
+  f="$STORE/$NAME/$topic.excalidraw"
+  [ -f "$f" ] || die "no board $f"
+  start
+  cli import "$f" --replace >/dev/null
+  fit
+  log "loaded $f"
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: pi-canvas [command]   (the project is the git repo, or directory, you run it in)
+
+  toggle        show the board beside the focused window, or hide it (default)
+  show | hide   show the board, or park it on a hidden workspace (stays live)
+  close         close the board's window (frees its memory)
+  status        JSON: project, url, running, viewers, window (shown|hidden|closed)
+  url           start the server and print its URL
+  save <topic>  export the board to ~/.pi-canvas/boards/<project>/<topic>.excalidraw and commit
+  load <topic>  replace the board with a saved one
+  mcp           run the MCP stdio server for this project (for `pi mcp add`)
+  stop          stop this project's server
+  ls            list all projects' servers
+  gc            stop every server that no window is watching
+EOF
+}
+
+cmd=${1:-toggle}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  ls) printf '%-28s %-6s %-8s %-8s %-9s %s\n' PROJECT PORT STATE VIEWERS MEM ROOT; each_project ls_one ;;
+  gc) each_project gc_one ;;
+  -h | --help | help) usage ;;
+  *)
+    project
+    case "$cmd" in
+      toggle)
+        win=$(canvas_window)
+        if [ -n "$win" ] && [ "${win#*|}" = "$(aerospace list-workspaces --focused)" ]; then hide; else show; fi ;;
+      show) show ;;
+      hide) hide ;;
+      close) close_window ;;
+      status) status ;;
+      url) start; echo "$URL" ;;
+      save) save "$@" ;;
+      load) load "$@" ;;
+      mcp) start; EXPRESS_SERVER_URL="$URL" exec npx -y "$MCP_PKG" ;;
+      stop) docker stop "$CTR" >/dev/null 2>&1 || true ;;
+      *) usage; exit 2 ;;
+    esac ;;
+esac
